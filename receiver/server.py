@@ -8,10 +8,15 @@ Data port (h2c, prior knowledge):
 
 Control app (HTTP/1.1, separate port):
   POST /control/withhold   {"enabled": bool}   hold / stop holding receipts
-  POST /control/release                        flush all withheld receipts
-  POST /control/goaway     {"last_stream_id": int|null}
+  POST /control/release    {"count": int|null} flush withheld receipts
+                           (all, or only the first `count`)
+  POST /control/goaway     {"last_stream_id": int|null, "receipts": "none"|"all"|int}
         send GOAWAY once per live connection; default last_stream_id is the
-        highest stream id fully processed on that connection so far.
+        highest stream id fully processed on that connection so far. With
+        `receipts` the GOAWAY frame and up to that many withheld receipts are
+        written to the wire in a single write ("all" = every withheld
+        receipt); any remaining receipts stay withheld for a later
+        /control/release.
   POST /control/disconnect                     drop all connections abruptly
   POST /control/reset                          clear archives/drill state
   GET  /stats                                  per-package count + sha256
@@ -31,7 +36,7 @@ import h2.connection
 import h2.events
 import h2.exceptions
 from hyperframe.frame import GoAwayFrame
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 log = logging.getLogger("receiver")
@@ -64,6 +69,7 @@ class ArchiveReceiver:
         self.connections: set[ConnState] = set()
         self._queue: asyncio.Queue = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+        self.reset_generation = 0  # bumped by reset(): queued work is stale
 
     # ------------------------------------------------------------------ util
     def _record_archive(self, doc_id: str, body: bytes) -> dict:
@@ -83,7 +89,7 @@ class ArchiveReceiver:
             item = await self._queue.get()
             if item is None:  # shutdown sentinel
                 return
-            state, stream_id, doc_id, body = item
+            state, stream_id, doc_id, body, generation = item
             if state.closed:
                 continue
             # After GOAWAY, streams above last_stream_id are never processed:
@@ -94,13 +100,19 @@ class ArchiveReceiver:
                 continue
             if self.process_delay:
                 await asyncio.sleep(self.process_delay)
-            # Re-check after the delay: a GOAWAY may have arrived while this
-            # item was waiting, in which case it must not be archived here
-            # (the gateway is retransmitting it to the new endpoint).
+            # Re-check after the delay: GOAWAY or reset may have arrived
+            # while this item was waiting, in which case it must not be
+            # archived here (the gateway is retransmitting it or has already
+            # given up on it).
+            if state.closed or generation != self.reset_generation:
+                continue
             if state.goaway_last is not None and stream_id > state.goaway_last:
                 log.info("[%s] drop stream %d (> goaway last %d)",
                          self.name, stream_id, state.goaway_last)
                 continue
+            # Archive and record the processed stream in one synchronous
+            # step: a GOAWAY cannot interleave, so `max_processed` and the
+            # archive ledger agree on which streams this connection handled.
             info = self._record_archive(doc_id, body)
             state.max_processed = max(state.max_processed, stream_id)
             receipt = json.dumps({
@@ -123,17 +135,22 @@ class ArchiveReceiver:
             return
         try:
             async with state.lock:
-                state.conn.send_headers(stream_id, [
-                    (":status", "200"),
-                    ("content-type", "application/json"),
-                    ("content-length", str(len(receipt))),
-                ], end_stream=False)
-                state.conn.send_data(stream_id, receipt, end_stream=True)
+                self._queue_receipt(state, stream_id, receipt)
                 state.writer.write(state.conn.data_to_send())
                 await state.writer.drain()
         except (ConnectionError, RuntimeError, h2.exceptions.H2Error) as exc:
             log.warning("[%s] receipt send failed stream=%d: %s",
                         self.name, stream_id, exc)
+
+    @staticmethod
+    def _queue_receipt(state: ConnState, stream_id: int, receipt: bytes):
+        """Serialize a receipt into h2's outbound buffer (caller holds lock)."""
+        state.conn.send_headers(stream_id, [
+            (":status", "200"),
+            ("content-type", "application/json"),
+            ("content-length", str(len(receipt))),
+        ], end_stream=False)
+        state.conn.send_data(stream_id, receipt, end_stream=True)
 
     # ------------------------------------------------------------ h2c server
     async def handle_connection(self, reader: asyncio.StreamReader,
@@ -197,7 +214,8 @@ class ArchiveReceiver:
                 receipt = json.dumps({"error": "unknown path"}).encode()
                 asyncio.create_task(self._send_error(state, sid, receipt))
                 return
-            self._queue.put_nowait((state, sid, st["id"], bytes(st["buf"])))
+            self._queue.put_nowait(
+                (state, sid, st["id"], bytes(st["buf"]), self.reset_generation))
         elif isinstance(event, h2.events.StreamReset):
             state.streams.pop(sid, None)
 
@@ -216,8 +234,15 @@ class ArchiveReceiver:
     async def set_withhold(self, enabled: bool):
         self.withhold = enabled
 
-    async def release_receipts(self) -> int:
-        pending, self.pending_receipts = self.pending_receipts, []
+    async def release_receipts(self, count: int | None = None) -> int:
+        """Flush withheld receipts: all, or only the first `count` in order."""
+        if count is None:
+            pending, self.pending_receipts = self.pending_receipts, []
+        else:
+            count = max(0, count)
+            pending = self.pending_receipts[:count]
+            keep = self.pending_receipts[count:]
+            self.pending_receipts = keep
         delivered = 0
         for state, stream_id, receipt in pending:
             if not state.closed:
@@ -225,13 +250,34 @@ class ArchiveReceiver:
                 delivered += 1
         return delivered
 
-    async def send_goaway(self, last_stream_id: int | None = None) -> dict:
+    def _take_receipts(self, state: ConnState, count: int | None,
+                       last: int | None = None):
+        """Remove withheld receipts of `state` (first `count`, or all).
+
+        Only receipts for streams <= `last` are eligible: a GOAWAY promises
+        the far side that streams above `last` were not processed here, so
+        releasing such a receipt alongside it would contradict the frame.
+        """
+        mine = [p for p in self.pending_receipts
+                if p[0] is state and (last is None or p[1] <= last)]
+        take = mine if count is None else mine[:max(0, count)]
+        self.pending_receipts = [p for p in self.pending_receipts
+                                 if not any(p is t for t in take)]
+        return take
+
+    async def send_goaway(self, last_stream_id: int | None = None,
+                          receipts: int | None = None) -> dict:
         """Send GOAWAY once per live connection.
 
         The frame is written directly (not via conn.close_connection()) so
         the h2 state machine stays usable: streams <= last_stream_id must
         still be able to finish and receive their (possibly withheld)
         receipts, and late frames from the client must not kill the conn.
+
+        `receipts`: None = keep every receipt withheld (-1/"all" = release
+        all, n = release the first n). Released receipts are written in the
+        same single write as the GOAWAY frame, GOAWAY first, so the far side
+        sees them back to back in one TCP read.
         """
         results = {}
         for state in list(self.connections):
@@ -239,18 +285,26 @@ class ArchiveReceiver:
                 continue  # only once per connection
             last = state.max_processed if last_stream_id is None else last_stream_id
             state.goaway_last = last
+            take = [] if receipts is None else self._take_receipts(
+                state, None if receipts < 0 else receipts, last)
             try:
                 frame = GoAwayFrame(stream_id=0)
                 frame.last_stream_id = last
                 frame.error_code = 0
                 async with state.lock:
-                    state.writer.write(frame.serialize())
+                    # Bytes h2 already queued go first, then the GOAWAY, then
+                    # the released receipts -- all in one write so their wire
+                    # order is unambiguous.
                     out = state.conn.data_to_send()
-                    if out:
-                        state.writer.write(out)
+                    for _, stream_id, receipt in take:
+                        self._queue_receipt(state, stream_id, receipt)
+                    out += frame.serialize() + state.conn.data_to_send()
+                    state.writer.write(out)
                     await state.writer.drain()
-                results[state.label()] = last
-                log.info("[%s] GOAWAY sent last_stream_id=%d", self.name, last)
+                results[state.label()] = {"last_stream_id": last,
+                                          "receipts": len(take)}
+                log.info("[%s] GOAWAY sent last_stream_id=%d receipts=%d",
+                         self.name, last, len(take))
             except (ConnectionError, RuntimeError, h2.exceptions.H2Error) as exc:
                 log.warning("[%s] GOAWAY failed: %s", self.name, exc)
         return results
@@ -267,12 +321,23 @@ class ArchiveReceiver:
         return n
 
     async def reset(self):
+        """Clear archives/drill state and drop live connections, so a repeat
+        drill starts from a fresh connection with no GOAWAY/withhold state.
+
+        Bumping `reset_generation` discards work still sitting in the
+        processing queue: it belongs to the old drill and must not be
+        archived into the new ledger.
+        """
         self.archives.clear()
         self.pending_receipts.clear()
         self.withhold = False
+        self.reset_generation += 1
         for state in list(self.connections):
-            state.max_processed = 0
             state.goaway_last = None
+            try:
+                state.writer.transport.abort()
+            except (ConnectionError, RuntimeError):
+                pass
 
     def stats(self) -> dict:
         return {
@@ -293,6 +358,24 @@ class WithholdIn(BaseModel):
 
 class GoawayIn(BaseModel):
     last_stream_id: int | None = None
+    # None/"none": keep all receipts withheld; "all"/-1: release all; n>=0:
+    # release the first n withheld receipts together with the GOAWAY.
+    receipts: int | str | None = None
+
+
+class ReleaseIn(BaseModel):
+    count: int | None = None
+
+
+def _receipt_count(value: int | str | None) -> int | None:
+    """Map the control payload to send_goaway's `receipts` argument."""
+    if value is None or value == "none":
+        return None
+    if value == "all" or value == -1:
+        return -1
+    if isinstance(value, int) and value >= 0:
+        return value
+    raise ValueError("receipts must be 'none', 'all' or a non-negative int")
 
 
 def make_control_app(receiver: ArchiveReceiver) -> FastAPI:
@@ -305,13 +388,18 @@ def make_control_app(receiver: ArchiveReceiver) -> FastAPI:
         return {"withhold": receiver.withhold}
 
     @app.post("/control/release")
-    async def release():
-        return {"released": await receiver.release_receipts()}
+    async def release(body: ReleaseIn | None = None):
+        count = body.count if body else None
+        return {"released": await receiver.release_receipts(count)}
 
     @app.post("/control/goaway")
     async def goaway(body: GoawayIn | None = None):
         last = body.last_stream_id if body else None
-        return {"goaway": await receiver.send_goaway(last)}
+        try:
+            receipts = _receipt_count(body.receipts if body else None)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"goaway": await receiver.send_goaway(last, receipts)}
 
     @app.post("/control/disconnect")
     async def disconnect():

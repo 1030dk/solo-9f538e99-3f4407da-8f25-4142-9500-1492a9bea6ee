@@ -8,15 +8,17 @@ via callbacks: on_receipt / on_goaway / on_disconnect.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 
 import h2.config
 import h2.connection
 import h2.events
+import h2.exceptions
 from h2.connection import ConnectionState
 
 log = logging.getLogger("gateway.h2client")
+
+FRAME_HEADER_LEN = 9
 
 
 class H2ClientConnection:
@@ -40,6 +42,7 @@ class H2ClientConnection:
         self._lock = asyncio.Lock()          # guards the h2 state machine
         self._window_event = asyncio.Event() # set on WINDOW_UPDATE / settings
         self._reader_task: asyncio.Task | None = None
+        self._inbuf = bytearray()            # raw bytes not yet fed to h2
 
     # ------------------------------------------------------------ lifecycle
     async def connect(self):
@@ -113,60 +116,89 @@ class H2ClientConnection:
         return sid
 
     # ------------------------------------------------------------- reading
+    def _take_frame(self) -> bytes | None:
+        """Split one complete h2 frame off the receive buffer (or None)."""
+        if len(self._inbuf) < FRAME_HEADER_LEN:
+            return None
+        length = (self._inbuf[0] << 16) | (self._inbuf[1] << 8) | self._inbuf[2]
+        total = FRAME_HEADER_LEN + length
+        if len(self._inbuf) < total:
+            return None
+        frame = bytes(self._inbuf[:total])
+        del self._inbuf[:total]
+        return frame
+
+    async def _process_frame(self, frame: bytes):
+        """Feed exactly one frame to h2 and act on its events in wire order.
+
+        Processing one frame at a time is what makes a GOAWAY and receipts
+        that arrive in the same TCP read behave exactly like the same frames
+        arriving in separate reads: the GOAWAY takes effect as soon as its
+        frame is complete (without waiting for later receipts), and frames
+        that follow it on the wire are still delivered to the old streams.
+        h2 moves the connection to CLOSED on RECV_GOAWAY and would reject
+        those later frames, so rewind the connection state right after the
+        GOAWAY event; `self.draining` already blocks new streams.
+        """
+        actions = []  # (kind, stream_or_last_id, payload), in event order
+        async with self._lock:
+            events = self.conn.receive_data(frame)
+            for event in events:
+                if isinstance(event, h2.events.ResponseReceived):
+                    pass  # status headers; body carries the receipt
+                elif isinstance(event, h2.events.DataReceived):
+                    self.conn.acknowledge_received_data(
+                        event.flow_controlled_length, event.stream_id)
+                    rec = self.streams.get(event.stream_id)
+                    if rec is not None:
+                        rec.receipt_buf.extend(event.data)
+                elif isinstance(event, h2.events.StreamEnded):
+                    rec = self.streams.get(event.stream_id)
+                    if rec is not None:
+                        actions.append(
+                            ("receipt", event.stream_id,
+                             bytes(rec.receipt_buf)))
+                elif isinstance(event, h2.events.StreamReset):
+                    rec = self.streams.get(event.stream_id)
+                    if rec is not None:
+                        actions.append(("receipt", event.stream_id, None))
+                elif isinstance(event, h2.events.ConnectionTerminated):
+                    actions.append(("goaway", event.last_stream_id, None))
+                    self.conn.state_machine.state = ConnectionState.CLIENT_OPEN
+                elif isinstance(event, (h2.events.WindowUpdated,
+                                        h2.events.RemoteSettingsChanged)):
+                    self._window_event.set()
+            # Flush before the next frame, so the GOAWAY (which clears h2's
+            # outbound buffer) cannot drop acknowledgements queued before it.
+            out = self.conn.data_to_send()
+            if out:
+                self.writer.write(out)
+        # Dispatch outside the h2 lock, preserving wire order.
+        for kind, sid, payload in actions:
+            if kind == "goaway":
+                self.core.on_goaway(self, sid)
+            else:
+                self.core.on_receipt(self, sid, payload)
+
     async def _read_loop(self):
-        receipts = []
-        goaway = None
         try:
             while True:
                 data = await self.reader.read(65535)
                 if not data:
                     break
-                receipts.clear()
-                async with self._lock:
-                    events = self.conn.receive_data(data)
-                    for event in events:
-                        if isinstance(event, h2.events.ResponseReceived):
-                            pass  # status headers; body carries the receipt
-                        elif isinstance(event, h2.events.DataReceived):
-                            self.conn.acknowledge_received_data(
-                                event.flow_controlled_length, event.stream_id)
-                            rec = self.streams.get(event.stream_id)
-                            if rec is not None:
-                                rec.receipt_buf.extend(event.data)
-                        elif isinstance(event, h2.events.StreamEnded):
-                            rec = self.streams.get(event.stream_id)
-                            if rec is not None:
-                                receipts.append(
-                                    (event.stream_id, bytes(rec.receipt_buf)))
-                        elif isinstance(event, h2.events.StreamReset):
-                            rec = self.streams.get(event.stream_id)
-                            if rec is not None:
-                                receipts.append((event.stream_id, None))
-                        elif isinstance(event, h2.events.ConnectionTerminated):
-                            goaway = event
-                            # RFC 7540 §6.8: streams opened before GOAWAY may
-                            # still complete on this connection. h2's state
-                            # machine jumps to CLOSED on RECV_GOAWAY and would
-                            # reject those late frames, so rewind it to
-                            # CLIENT_OPEN; `self.draining` already prevents
-                            # us from opening new streams here.
-                            self.conn.state_machine.state = \
-                                ConnectionState.CLIENT_OPEN
-                        elif isinstance(event, (h2.events.WindowUpdated,
-                                                h2.events.RemoteSettingsChanged)):
-                            self._window_event.set()
-                    out = self.conn.data_to_send()
-                    if out:
-                        self.writer.write(out)
-                # Dispatch outside the h2 lock.
-                for sid, payload in receipts:
-                    self.core.on_receipt(self, sid, payload)
-                if goaway is not None:
-                    self.core.on_goaway(self, goaway.last_stream_id)
-                    goaway = None
-        except (ConnectionError, asyncio.IncompleteReadError) as exc:
+                self._inbuf.extend(data)
+                while True:
+                    frame = self._take_frame()
+                    if frame is None:
+                        break
+                    await self._process_frame(frame)
+        except (ConnectionError, asyncio.IncompleteReadError,
+                h2.exceptions.ProtocolError) as exc:
             log.info("connection to %s broke: %s", self.endpoint_name, exc)
         finally:
+            # A GOAWAY frame that is still incomplete in `_inbuf` is never
+            # processed: from the gateway's point of view this is a plain
+            # disconnect, so on_disconnect resolves everything unreceipted.
             self.closed = True
             self.core.on_disconnect(self)
 
